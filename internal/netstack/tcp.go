@@ -137,7 +137,7 @@ type tcpConn struct {
 	timerDeadline time.Time
 }
 
-func (s *Stack) tcpInput(seg []byte, dst uint32) {
+func (s *Stack) tcpInput(seg []byte, dst uint32, borrowed bool) {
 	if len(seg) < 20 {
 		return
 	}
@@ -157,7 +157,7 @@ func (s *Stack) tcpInput(seg []byte, dst uint32) {
 
 	if flags&(flagSYN|flagACK) == flagSYN {
 		if c != nil && c.irs == seq {
-			c.input(flags, seq, ack, window, payload)
+			c.input(flags, seq, ack, window, payload, borrowed)
 			return
 		}
 		if c != nil {
@@ -210,7 +210,7 @@ func (s *Stack) tcpInput(seg []byte, dst uint32) {
 		return
 	}
 	if c != nil {
-		c.input(flags, seq, ack, window, payload)
+		c.input(flags, seq, ack, window, payload, borrowed)
 		return
 	}
 	if flags&flagRST != 0 {
@@ -238,14 +238,17 @@ func (s *Stack) sendTCP(key flowKey, seq, ack uint32, flags byte, window uint16,
 	binary.BigEndian.PutUint32(p[4:], seq)
 	if flags&flagACK != 0 {
 		binary.BigEndian.PutUint32(p[8:], ack)
+	} else {
+		binary.BigEndian.PutUint32(p[8:], 0)
 	}
 	p[12] = byte(headerLen/4) << 4
 	p[13] = flags
 	binary.BigEndian.PutUint16(p[14:], window)
+	p[16], p[17], p[18], p[19] = 0, 0, 0, 0
 	copy(p[20:], opts)
 	copy(p[headerLen:], data)
 	binary.BigEndian.PutUint16(p[16:], transportSum(p, key.ip, guestIP, protoTCP))
-	s.output(f)
+	s.emit(f)
 }
 
 // sendTCPFromRing sends a segment whose payload is copied directly from
@@ -270,7 +273,7 @@ func (s *Stack) sendTCPFromRing(key flowKey, seq, ack uint32, flags byte, window
 		ring.copyAt(p[headerLen:headerLen+size], off)
 	}
 	binary.BigEndian.PutUint16(p[16:], transportSum(p, key.ip, guestIP, protoTCP))
-	s.output(f)
+	s.emit(f)
 }
 
 // dial connects to the remote, then answers the guest's SYN.
@@ -347,6 +350,9 @@ func (c *tcpConn) flush() {
 	if c.state != tcpEstablished {
 		return
 	}
+	s := c.stack
+	prevBatch := s.batching
+	s.batching = true
 	sent := false
 	for {
 		unsent := c.sendq.size - c.inFlight()
@@ -368,6 +374,10 @@ func (c *tcpConn) flush() {
 		c.sndNxt++
 		c.finSent = true
 		sent = true
+	}
+	s.batching = prevBatch
+	if !prevBatch {
+		s.flushBatch()
 	}
 	if sent || (c.sendq.size > 0 && seqDiff(c.sndWL, c.sndNxt) <= 0) {
 		c.armTimer()
@@ -494,7 +504,7 @@ func (c *tcpConn) reset() {
 }
 
 // input takes one segment of the guest.
-func (c *tcpConn) input(flags byte, seq, ack uint32, window uint16, payload []byte) {
+func (c *tcpConn) input(flags byte, seq, ack uint32, window uint16, payload []byte, borrowed bool) {
 	if flags&flagRST != 0 {
 		c.close()
 		return
@@ -566,6 +576,9 @@ func (c *tcpConn) input(flags byte, seq, ack uint32, window uint16, payload []by
 		}
 		data := payload[min(skip, len(payload)):]
 		if len(data) > 0 && !c.guestFin {
+			if borrowed {
+				data = append([]byte(nil), data...)
+			}
 			c.toHost = append(c.toHost, data)
 			c.buffered += len(data)
 			c.rcvNxt += uint32(len(data))
