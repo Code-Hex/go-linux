@@ -21,9 +21,16 @@ const (
 	// receiveBuffer is how many bytes from the guest wait for the
 	// remote before the guest's window closes.
 	receiveBuffer = 256 << 10
+	// sendRingCap is the fixed power-of-2 capacity of a connection's
+	// send ring buffer.
+	sendRingCap  = 2 << 20
+	sendRingMask = sendRingCap - 1
 	// sendBufferHigh is how many bytes from the remote wait for the
 	// guest before the remote is no longer read.
-	sendBufferHigh = 512 << 10
+	sendBufferHigh = sendRingCap
+	// sendBufferLow is the watermark at which a paused reader resumes,
+	// avoiding wake-up storms on every ACK.
+	sendBufferLow = sendRingCap / 2
 
 	retransmitTimeout    = time.Second
 	maxRetransmitTimeout = 8 * time.Second
@@ -48,16 +55,57 @@ const (
 // Sequence numbers wrap: they are compared by their signed difference.
 func seqDiff(a, b uint32) int32 { return int32(a - b) }
 
+var sendBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, sendRingCap)
+		return &b
+	},
+}
+
+// sendRing is a single-producer (readRemote), single-consumer (stack mu)
+// ring buffer of fixed power-of-2 capacity.
+type sendRing struct {
+	buf  []byte
+	head int
+	size int
+}
+
+func (r *sendRing) freeContiguous() []byte {
+	free := len(r.buf) - r.size
+	if free <= 0 {
+		return nil
+	}
+	tail := (r.head + r.size) & sendRingMask
+	end := min(len(r.buf), tail+free)
+	return r.buf[tail:end]
+}
+
+func (r *sendRing) discard(n int) {
+	r.head = (r.head + n) & sendRingMask
+	r.size -= n
+}
+
+func (r *sendRing) copyAt(dst []byte, off int) {
+	pos := (r.head + off) & sendRingMask
+	n := copy(dst, r.buf[pos:])
+	if n < len(dst) {
+		copy(dst[n:], r.buf)
+	}
+}
+
 // tcpConn is one connection of the guest, terminated here and carried
 // on by a Conn of the Backend. Everything is guarded by the stack's mu.
 type tcpConn struct {
 	stack *Stack
 	key   flowKey
 	state tcpState
-	// cond is signalled when what its goroutines wait for changes.
-	cond   *sync.Cond
-	cancel context.CancelFunc
-	conn   Conn
+	// readCond wakes readRemote; writeCond wakes writeRemote.
+	readCond     *sync.Cond
+	writeCond    *sync.Cond
+	readWaiting  bool
+	writeWaiting bool
+	cancel       context.CancelFunc
+	conn         Conn
 
 	// Receiving from the guest.
 	irs     uint32 // the guest's initial sequence number
@@ -75,13 +123,18 @@ type tcpConn struct {
 	sndWL               uint32 // the right edge of the guest's window
 	sndWS               uint8
 	mss                 int
-	sendq               []byte
+	sendq               sendRing
+	sendBufPtr          *[]byte
+	reading             bool // true while readRemote is inside conn.Read
 	remoteEOF           bool // the remote ended: FIN follows the data
 	finSent             bool
 
-	rto     time.Duration
-	retries int
-	timer   *time.Timer
+	rto           time.Duration
+	retries       int
+	timer         *time.Timer
+	timerActive   bool
+	timerArmedAt  time.Time
+	timerDeadline time.Time
 }
 
 func (s *Stack) tcpInput(seg []byte, dst uint32) {
@@ -141,7 +194,8 @@ func (s *Stack) tcpInput(seg []byte, dst uint32) {
 		if scaled {
 			c.rcvWS = 4
 		}
-		c.cond = sync.NewCond(&s.mu)
+		c.readCond = sync.NewCond(&s.mu)
+		c.writeCond = sync.NewCond(&s.mu)
 		c.sndUna, c.sndNxt = c.iss, c.iss
 		c.sndWL = c.iss + 1 + uint32(window)
 		addr, ok := remote(dst)
@@ -194,6 +248,31 @@ func (s *Stack) sendTCP(key flowKey, seq, ack uint32, flags byte, window uint16,
 	s.output(f)
 }
 
+// sendTCPFromRing sends a segment whose payload is copied directly from
+// ring starting at logical offset off. s.mu is held.
+func (s *Stack) sendTCPFromRing(key flowKey, seq, ack uint32, flags byte, window uint16, opts []byte, ring *sendRing, off, size int) {
+	headerLen := 20 + len(opts)
+	f, p := s.frame(s.guestMAC, key.ip, guestIP, protoTCP, headerLen+size)
+	binary.BigEndian.PutUint16(p[0:], key.port)
+	binary.BigEndian.PutUint16(p[2:], key.guestPort)
+	binary.BigEndian.PutUint32(p[4:], seq)
+	if flags&flagACK != 0 {
+		binary.BigEndian.PutUint32(p[8:], ack)
+	} else {
+		binary.BigEndian.PutUint32(p[8:], 0)
+	}
+	p[12] = byte(headerLen/4) << 4
+	p[13] = flags
+	binary.BigEndian.PutUint16(p[14:], window)
+	p[16], p[17], p[18], p[19] = 0, 0, 0, 0
+	copy(p[20:], opts)
+	if size > 0 {
+		ring.copyAt(p[headerLen:headerLen+size], off)
+	}
+	binary.BigEndian.PutUint16(p[16:], transportSum(p, key.ip, guestIP, protoTCP))
+	s.output(f)
+}
+
 // dial connects to the remote, then answers the guest's SYN.
 func (c *tcpConn) dial(ctx context.Context, addr netip.AddrPort) {
 	conn, err := c.stack.backend.DialTCP(ctx, addr)
@@ -212,7 +291,12 @@ func (c *tcpConn) dial(ctx context.Context, addr netip.AddrPort) {
 		c.close()
 		return
 	}
+	if tc, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
+		tc.SetReadBuffer(sendRingCap) //nolint:errcheck // best-effort hint to enlarge the host socket receive buffer
+	}
 	c.conn = conn
+	c.sendBufPtr = sendBufPool.Get().(*[]byte)
+	c.sendq.buf = *c.sendBufPtr
 	c.state = tcpSynReceived
 	c.synAck()
 	go c.readRemote()
@@ -228,12 +312,12 @@ func (c *tcpConn) window() uint16 {
 func (c *tcpConn) send(flags byte, seq uint32, size int, opts []byte) {
 	wnd := c.window()
 	c.lastWnd = int(wnd) << c.rcvWS
-	var data []byte
 	if size > 0 {
 		off := int(seqDiff(seq, c.sndUna))
-		data = c.sendq[off : off+size]
+		c.stack.sendTCPFromRing(c.key, seq, c.rcvNxt, flags, wnd, opts, &c.sendq, off, size)
+		return
 	}
-	c.stack.sendTCP(c.key, seq, c.rcvNxt, flags, wnd, opts, data)
+	c.stack.sendTCP(c.key, seq, c.rcvNxt, flags, wnd, opts, nil)
 }
 
 func (c *tcpConn) ack() { c.send(flagACK, c.sndNxt, 0, nil) }
@@ -265,51 +349,69 @@ func (c *tcpConn) flush() {
 	}
 	sent := false
 	for {
-		unsent := len(c.sendq) - c.inFlight()
+		unsent := c.sendq.size - c.inFlight()
 		room := int(seqDiff(c.sndWL, c.sndNxt))
 		if unsent <= 0 || room <= 0 || c.finSent {
 			break
 		}
 		n := min(unsent, room, c.mss)
-		c.send(flagACK|flagPSH, c.sndNxt, n, nil)
+		flags := byte(flagACK)
+		if n == unsent || n == room {
+			flags |= flagPSH
+		}
+		c.send(flags, c.sndNxt, n, nil)
 		c.sndNxt += uint32(n)
 		sent = true
 	}
-	if c.remoteEOF && !c.finSent && c.inFlight() == len(c.sendq) {
+	if c.remoteEOF && !c.finSent && c.inFlight() == c.sendq.size {
 		c.send(flagFIN|flagACK, c.sndNxt, 0, nil)
 		c.sndNxt++
 		c.finSent = true
 		sent = true
 	}
-	if sent || (len(c.sendq) > 0 && seqDiff(c.sndWL, c.sndNxt) <= 0) {
+	if sent || (c.sendq.size > 0 && seqDiff(c.sndWL, c.sndNxt) <= 0) {
 		c.armTimer()
 	}
-	// readRemote waits while the queue is full.
-	c.cond.Broadcast()
 }
 
 func (c *tcpConn) armTimer() {
-	if c.timer != nil {
+	if c.timerActive {
 		return
 	}
-	var timer *time.Timer
-	timer = time.AfterFunc(c.rto, func() {
-		s := c.stack
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if c.timer != timer {
-			return // stopped, or armed again, meanwhile
-		}
-		c.timer = nil
-		c.onTimer()
-	})
-	c.timer = timer
+	now := time.Now()
+	c.timerActive = true
+	c.timerArmedAt = now
+	c.timerDeadline = now.Add(c.rto)
+	if c.timer == nil {
+		c.timer = time.AfterFunc(c.rto, func() {
+			s := c.stack
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if !c.timerActive || time.Now().Before(c.timerDeadline) {
+				return
+			}
+			c.timerActive = false
+			c.onTimer()
+		})
+		return
+	}
+	c.timer.Reset(c.rto)
+}
+
+func (c *tcpConn) resetTimer() {
+	if c.timerActive && time.Since(c.timerArmedAt) < c.rto/4 {
+		return
+	}
+	c.timerActive = false
+	c.armTimer()
 }
 
 func (c *tcpConn) clearTimer() {
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
+	if c.timerActive {
+		c.timerActive = false
+		if c.timer != nil {
+			c.timer.Stop()
+		}
 	}
 }
 
@@ -335,11 +437,24 @@ func (c *tcpConn) onTimer() {
 		c.sndNxt = c.sndUna
 		c.finSent = false
 		c.flush()
-	case len(c.sendq) > 0:
+	case c.sendq.size > 0:
 		// A zero window probe: a segment outside the window makes the
 		// guest acknowledge.
 		c.send(flagACK, c.sndUna-1, 0, nil)
 		c.armTimer()
+	}
+}
+
+// releaseSendBuf returns the pooled ring buffer once the connection is
+// closed and readRemote is not writing into it. s.mu is held.
+func (c *tcpConn) releaseSendBuf() {
+	if c.state == tcpClosed && !c.reading && c.sendBufPtr != nil {
+		bp := c.sendBufPtr
+		c.sendBufPtr = nil
+		c.sendq.buf = nil
+		c.sendq.head = 0
+		c.sendq.size = 0
+		sendBufPool.Put(bp)
 	}
 }
 
@@ -360,7 +475,13 @@ func (c *tcpConn) close() {
 	if c.conn != nil {
 		c.conn.Close() //nolint:errcheck // the connection has ended; nothing is left to tell
 	}
-	c.cond.Broadcast()
+	if c.readWaiting {
+		c.readCond.Signal()
+	}
+	if c.writeWaiting {
+		c.writeCond.Signal()
+	}
+	c.releaseSendBuf()
 }
 
 // reset ends the connection for both sides.
@@ -401,17 +522,18 @@ func (c *tcpConn) input(flags byte, seq, ack uint32, window uint16, payload []by
 			n--
 		}
 		if n > 0 {
-			c.sendq = c.sendq[n:]
-			if len(c.sendq) == 0 {
-				c.sendq = nil
+			c.sendq.discard(n)
+			if c.readWaiting && c.sendq.size <= sendBufferLow {
+				c.readCond.Signal()
 			}
 		}
 		c.sndUna = ack
 		c.retries = 0
 		c.rto = retransmitTimeout
-		c.clearTimer()
 		if c.sndUna != c.sndNxt {
-			c.armTimer()
+			c.resetTimer()
+		} else {
+			c.clearTimer()
 		}
 	}
 	if c.state == tcpSynReceived {
@@ -452,7 +574,9 @@ func (c *tcpConn) input(flags byte, seq, ack uint32, window uint16, payload []by
 			c.guestFin = true
 			c.rcvNxt++
 		}
-		c.cond.Broadcast()
+		if c.writeWaiting {
+			c.writeCond.Signal()
+		}
 		needAck = true
 	}
 	before := c.sndNxt
@@ -475,16 +599,32 @@ func (c *tcpConn) finish() {
 // reading while the queue is full.
 func (c *tcpConn) readRemote() {
 	s := c.stack
-	buf := make([]byte, 64<<10)
 	for {
-		n, err := c.conn.Read(buf)
 		s.mu.Lock()
+		for c.sendq.size >= sendBufferHigh && c.state != tcpClosed {
+			c.readWaiting = true
+			c.readCond.Wait()
+			c.readWaiting = false
+		}
 		if c.state == tcpClosed {
+			c.releaseSendBuf()
+			s.mu.Unlock()
+			return
+		}
+		dst := c.sendq.freeContiguous()
+		c.reading = true
+		s.mu.Unlock()
+
+		n, err := c.conn.Read(dst)
+		s.mu.Lock()
+		c.reading = false
+		if c.state == tcpClosed {
+			c.releaseSendBuf()
 			s.mu.Unlock()
 			return
 		}
 		if n > 0 {
-			c.sendq = append(c.sendq, buf[:n]...)
+			c.sendq.size += n
 			c.flush()
 		}
 		if errors.Is(err, io.EOF) {
@@ -500,9 +640,6 @@ func (c *tcpConn) readRemote() {
 			s.mu.Unlock()
 			return
 		}
-		for len(c.sendq) >= sendBufferHigh && c.state != tcpClosed {
-			c.cond.Wait()
-		}
 		s.mu.Unlock()
 	}
 }
@@ -515,7 +652,9 @@ func (c *tcpConn) writeRemote() {
 	defer s.mu.Unlock()
 	for {
 		for len(c.toHost) == 0 && !c.guestFin && c.state != tcpClosed {
-			c.cond.Wait()
+			c.writeWaiting = true
+			c.writeCond.Wait()
+			c.writeWaiting = false
 		}
 		if c.state == tcpClosed {
 			return
