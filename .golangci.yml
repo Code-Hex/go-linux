@@ -1,0 +1,58 @@
+version: "2"
+
+run:
+  timeout: 30m
+
+linters:
+  default: standard
+  enable:
+    # errcheck with check-blank catches `_ = f()` style full ignores; the
+    # errorlint / nilerr / nilnesserr trio catches comparing wrapped errors
+    # with ==, wrapping with %v instead of %w, and returning nil while err
+    # is non-nil.
+    - errcheck
+    - errorlint
+    - govet
+    - ineffassign
+    - nilerr
+    - nilnesserr
+    - staticcheck
+    - unused
+  settings:
+    staticcheck:
+      checks:
+        - all
+        # A negated conjunction states the one shape an instruction
+        # sequence must have (the JIT's verifier refuses what is not
+        # it); its De Morgan form spreads the shape over negations.
+        - -QF1001
+        # The checks golangci-lint leaves off by default.
+        - -ST1000
+        - -ST1003
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+    errcheck:
+      check-blank: true
+    errorlint:
+      errorf: true
+      asserts: true
+      comparison: true
+  exclusions:
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+    paths:
+      - testdata
+
+issues:
+  # Every finding, not the first ones of each kind.
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

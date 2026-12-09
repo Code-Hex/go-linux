@@ -1,0 +1,27 @@
+This directory holds files for testing zstd.NewReader.
+
+Each one is a Zstandard compressed file named as hash.arbitrary-name.zst,
+where hash is the first eight hexadecimal digits of the SHA256 hash
+of the expected uncompressed content:
+
+	zstd -d < 1890a371.gettysburg.txt-100x.zst | sha256sum | head -c 8
+	1890a371
+
+The test uses hash value to verify decompression result.
+
+The files below are not in the Go standard library's copy of this
+directory. They hold what the zstd program (v1.5.7, default level)
+makes of inputs the standard library's tests compress with it when they
+run, so that the tests here need no zstd program. Opticks is
+$GOROOT/src/testdata/Isaac.Newton-Opticks.txt.
+
+	dda0b33e.opticks-20x.zst
+		Opticks repeated 20 times (bigData in zstd_test.go):
+		zstd -z < opticks-20x > dda0b33e.opticks-20x.zst
+	c5d2fd1d.alphabet-256x.zst
+		"abcdefghijklmnop" repeated 256 times.
+	a1f259d4.bytes-64x.zst
+		The bytes 0 to 255, repeated 64 times.
+	daf766f0.opticks-advertisement.zst
+		Lines 46 to 49 of Opticks: few enough literals that the
+		compressor codes them as one Huffman stream.
