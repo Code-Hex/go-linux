@@ -118,11 +118,12 @@ type Stack struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu       sync.Mutex
-	closed   bool
-	guestMAC [6]byte // where frames for the guest go, as it last showed it
-	ipID     uint16
-	tcp      map[flowKey]*tcpConn
+	mu           sync.Mutex
+	closed       bool
+	guestMAC     [6]byte // where frames for the guest go, as it last showed it
+	ipID         uint16
+	ephemeral    uint16
+	tcp          map[flowKey]*tcpConn
 	udp      map[flowKey]*udpFlow
 	udpSweep *time.Timer
 	lookups  int
