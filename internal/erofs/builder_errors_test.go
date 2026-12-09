@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/goccy/go-linux/internal/erofs"
 )
@@ -168,5 +169,34 @@ func TestNewBuilderNeedsATemporaryFile(t *testing.T) {
 	if b, err := erofs.NewBuilder(out); err == nil {
 		closeAtEnd(t, b)
 		t.Fatal("NewBuilder succeeded without a directory for temporary files")
+	}
+}
+
+// Size is the size of an image as its superblock says, whatever follows
+// it; what has no superblock of an image is refused.
+func TestSizeIsWhatTheSuperblockSays(t *testing.T) {
+	b, path := newBuilder(t)
+	size, err := b.Finish(directory(nil), "sized", time.Unix(0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image = image[:size]
+	if got, err := erofs.Size(bytes.NewReader(append(bytes.Clone(image), "more after it"...))); err != nil || got != size {
+		t.Errorf("Size: %d, %v; want %d", got, err, size)
+	}
+	otherBlocks := bytes.Clone(image)
+	otherBlocks[1024+12] = 9
+	for name, data := range map[string][]byte{
+		"nothing":                nil,
+		"no superblock":          bytes.Repeat([]byte("x"), 4096),
+		"blocks of another size": otherBlocks,
+	} {
+		if got, err := erofs.Size(bytes.NewReader(data)); err == nil {
+			t.Errorf("%s: Size %d", name, got)
+		}
 	}
 }

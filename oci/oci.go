@@ -30,7 +30,7 @@
 //	//go:embed alpine.img
 //	var alpine []byte
 //
-//	image, err := oci.Read(bytes.NewReader(alpine), int64(len(alpine)))
+//	image, err := oci.Read(bytes.NewReader(alpine))
 //
 // The extended attributes of an image's files are kept (file
 // capabilities among them), but for those outside the name spaces
@@ -56,6 +56,7 @@ import (
 	"time"
 
 	linux "github.com/goccy/go-linux"
+	"github.com/goccy/go-linux/internal/erofs"
 	"github.com/goccy/go-linux/internal/rootfs"
 	"github.com/goccy/go-linux/internal/zstd"
 )
@@ -130,14 +131,16 @@ func (i *Image) WriteTo(w io.Writer) (int64, error) {
 }
 
 // Read makes the image of a converted image's file, as WriteTo writes
-// it, that r holds in its first size bytes: one embedded in the program
-// (go:embed, through bytes.NewReader), for one. Nothing is converted and
-// no cache is used. Machines read their file system from r while they
-// run, so r must not change while the image is in use; Close leaves it
-// open. A file of another version of go-linux, which converts images
-// another way, is refused: write it again with this one.
-func Read(r io.ReaderAt, size int64) (*Image, error) {
-	image, err := read(r, size)
+// it, that r holds from its start: one embedded in the program
+// (go:embed, through bytes.NewReader), or an *os.File, for two. The file
+// says where it ends, and what r holds after it is no part of it.
+// Nothing is converted and no cache is used. Machines read their file
+// system from r while they run, so r must not change while the image is
+// in use; Close leaves it open. A file of another version of go-linux,
+// which converts images another way, is refused: write it again with
+// this one.
+func Read(r io.ReaderAt) (*Image, error) {
+	image, err := read(r)
 	if err != nil {
 		return nil, fmt.Errorf("oci: %w", err)
 	}
@@ -219,7 +222,7 @@ type source struct {
 // cache's files and in the trailer of each (a file WriteTo wrote has no
 // name of the cache): an image converted another way is converted again.
 // It changes whenever the same image would give another file.
-const conversion = 5
+const conversion = 6
 
 // maxDocument bounds the JSON documents of an image.
 const maxDocument = 8 << 20
@@ -272,10 +275,11 @@ func cached(key digest, opts Options, from func() (*source, error)) (*Image, err
 	return open(path)
 }
 
-// trailerMagic ends the file of a converted image, after the file
-// system, the image's configuration as JSON, the JSON's length as a u64
-// and the conversion as a u64, so that a file of another conversion is
-// refused.
+// trailerMagic begins what follows the file system in the file of a
+// converted image (whose superblock says where it ends): then the
+// conversion as a u64, so that a file of another conversion is refused,
+// the length of the image's configuration as a u64, and the
+// configuration as JSON.
 const trailerMagic = "go-linux image\n"
 
 // open opens a converted image of the cache.
@@ -284,46 +288,91 @@ func open(path string) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := file.Stat()
-	if err != nil {
-		return nil, errors.Join(err, file.Close())
-	}
-	image, err := read(file, info.Size())
+	image, err := read(file)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("oci: %s: %w", path, err), file.Close())
 	}
 	return image, nil
 }
 
-// read makes the image of a converted image's file, size bytes of r.
-func read(r io.ReaderAt, size int64) (*Image, error) {
-	tail := make([]byte, 16+len(trailerMagic))
-	if size < int64(len(tail)) {
-		return nil, errors.New("not a converted image")
+// read makes the image of a converted image's file that r holds from
+// its start.
+func read(r io.ReaderAt) (*Image, error) {
+	size, err := erofs.Size(r)
+	if err != nil {
+		return nil, fmt.Errorf("not a converted image: %w", err)
 	}
-	if _, err := r.ReadAt(tail, size-int64(len(tail))); err != nil {
-		return nil, err
+	head := make([]byte, len(trailerMagic)+16)
+	if err := readFull(r, head, size); err != nil {
+		if !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		// The file system's last byte tells a file system cut short from
+		// one nothing follows.
+		switch err := readFull(r, make([]byte, 1), size-1); {
+		case errors.Is(err, io.EOF):
+			return nil, errors.New("not a converted image: its file system is cut short")
+		case err != nil:
+			return nil, err
+		}
+		return nil, errors.New("not a converted image: nothing follows the file system")
 	}
-	if string(tail[16:]) != trailerMagic {
-		return nil, errors.New("not a converted image")
+	if string(head[:len(trailerMagic)]) != trailerMagic {
+		if c, ok := earlierConversion(r, size); ok {
+			return nil, fmt.Errorf("%w (conversion %d, this go-linux makes %d): convert it again with this go-linux", ErrConversion, c, conversion)
+		}
+		return nil, errors.New("not a converted image: what follows the file system is no image's configuration")
 	}
-	if c := leUint64(tail[8:]); c != conversion {
+	if c := leUint64(head[len(trailerMagic):]); c != conversion {
 		return nil, fmt.Errorf("%w (conversion %d, this go-linux makes %d): convert it again with this go-linux", ErrConversion, c, conversion)
 	}
-	length := int64(leUint64(tail))
-	end := size - int64(len(tail))
-	if length > maxDocument || length > end {
-		return nil, errors.New("not a converted image")
+	length := leUint64(head[len(trailerMagic)+8:])
+	if length > maxDocument {
+		return nil, errors.New("not a converted image: a configuration larger than any")
 	}
 	raw := make([]byte, length)
-	if _, err := r.ReadAt(raw, end-length); err != nil {
+	if err := readFull(r, raw, size+int64(len(head))); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("not a converted image: its configuration is cut short")
+		}
 		return nil, err
 	}
-	image := &Image{r: r, size: end - length}
+	image := &Image{r: r, size: size}
 	if err := json.Unmarshal(raw, &image.config); err != nil {
 		return nil, fmt.Errorf("the image's configuration: %w", err)
 	}
 	return image, nil
+}
+
+// readFull reads len(p) bytes at off: a read that fills p is whole even
+// when it says io.EOF, as io.ReaderAt lets it, and one that does not says
+// io.EOF where r holds no more.
+func readFull(r io.ReaderAt, p []byte, off int64) error {
+	n, err := r.ReadAt(p, off)
+	switch {
+	case n == len(p):
+		return nil
+	case err == nil:
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// earlierConversion is the conversion of a file go-linux wrote before
+// conversion 6, whose file system the configuration followed as JSON,
+// then the JSON's length (u64), the conversion (u64) and trailerMagic.
+func earlierConversion(r io.ReaderAt, size int64) (uint64, bool) {
+	var raw json.RawMessage
+	decoder := json.NewDecoder(io.NewSectionReader(r, size, maxDocument))
+	if err := decoder.Decode(&raw); err != nil {
+		return 0, false
+	}
+	length := decoder.InputOffset()
+	tail := make([]byte, 16+len(trailerMagic))
+	if readFull(r, tail, size+length) != nil || string(tail[16:]) != trailerMagic || leUint64(tail) != uint64(length) {
+		return 0, false
+	}
+	return leUint64(tail[8:]), true
 }
 
 func leUint64(b []byte) uint64 {
@@ -382,16 +431,17 @@ func convert(src *source, out *os.File) (err error) {
 	return out.Truncate(size + int64(len(trailer)))
 }
 
-// trailerOf is what follows a converted image's file system: its
-// configuration as JSON, the JSON's length and trailerMagic.
+// trailerOf is what follows a converted image's file system:
+// trailerMagic, the conversion, the length of the image's configuration,
+// and the configuration as JSON.
 func trailerOf(config linux.ImageConfig) ([]byte, error) {
 	raw, err := json.Marshal(config)
 	if err != nil {
 		return nil, fmt.Errorf("oci: %w", err)
 	}
-	trailer := binary.LittleEndian.AppendUint64(append([]byte(nil), raw...), uint64(len(raw)))
-	trailer = binary.LittleEndian.AppendUint64(trailer, conversion)
-	return append(trailer, trailerMagic...), nil
+	trailer := binary.LittleEndian.AppendUint64([]byte(trailerMagic), conversion)
+	trailer = binary.LittleEndian.AppendUint64(trailer, uint64(len(raw)))
+	return append(trailer, raw...), nil
 }
 
 // apply lays one layer over the tree: a tar archive, as it is or

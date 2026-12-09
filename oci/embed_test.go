@@ -40,7 +40,7 @@ func TestImageWrittenOutIsReadFromMemory(t *testing.T) {
 	}
 
 	data := file.Bytes()
-	read, err := oci.Read(bytes.NewReader(data), int64(len(data)))
+	read, err := oci.Read(bytes.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,9 +64,10 @@ func TestReadRefusesWhatIsNoConvertedImage(t *testing.T) {
 	if _, err := image.WriteTo(&file); err != nil {
 		t.Fatal(err)
 	}
-	// The conversion is the u64 before the trailer's last 15 bytes.
+	// The conversion is the u64 after the line of 15 bytes that follows
+	// the file system.
 	other := bytes.Clone(file.Bytes())
-	at := len(other) - len("go-linux image\n") - 8
+	at := int(image.Size()) + len("go-linux image\n")
 	binary.LittleEndian.PutUint64(other[at:], binary.LittleEndian.Uint64(other[at:])+1)
 
 	for name, data := range map[string][]byte{
@@ -75,7 +76,7 @@ func TestReadRefusesWhatIsNoConvertedImage(t *testing.T) {
 		"file system only": file.Bytes()[:image.Size()],
 		"other conversion": other,
 	} {
-		if _, err := oci.Read(bytes.NewReader(data), int64(len(data))); err == nil {
+		if _, err := oci.Read(bytes.NewReader(data)); err == nil {
 			t.Errorf("%s: Read succeeded", name)
 		} else if name == "other conversion" && !errors.Is(err, oci.ErrConversion) {
 			t.Errorf("%s: %v, want the conversion named", name, err)

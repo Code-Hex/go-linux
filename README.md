@@ -58,10 +58,10 @@ are ordinary Linux programs for arm64.
 | --- | --- | --- | --- | --- |
 | What runs it | a library, in your Go process | a daemon (dockerd, containerd) | an OCI runtime (`runsc`) under Docker or containerd | a virtual machine monitor, one process per microVM |
 | What the host needs | nothing but the program: no cgo, root, daemon or KVM | the daemon, root or a rootless setup | Linux; ptrace, seccomp or KVM | Linux with KVM |
-| Host systems | macOS, Linux | Linux (macOS and Windows through a Linux VM) | Linux | Linux |
+| Host systems | macOS, Linux; amd64 and arm64 | Linux (macOS and Windows through a Linux VM) | Linux | Linux |
 | Kernel of the workload | its own Linux, in the process | the host's | gVisor's own, a reimplementation of Linux's system calls in user space | its own Linux, in a VM |
 | Isolation | a machine of its own; nothing of the host but what the `Config` grants | namespaces, cgroups, seccomp | system calls answered by a user-space kernel | hardware virtualization |
-| Workload's processor | emulated arm64 (JIT opt-in) | native | native | native |
+| Workload's processor | emulated arm64, on any host's processor (JIT opt-in on arm64 hosts) | native | native | native |
 | Images | OCI, linux/arm64 | OCI | OCI | a root file system image |
 | One self-contained binary | yes, with the image embedded | no | no | no |
 
@@ -148,7 +148,7 @@ golinux save -o alpine.img alpine:3.22
 var alpine []byte
 
 func main() {
-	image, err := oci.Read(bytes.NewReader(alpine), int64(len(alpine)))
+	image, err := oci.Read(bytes.NewReader(alpine))
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -215,8 +215,10 @@ conn, err := backend.Dial(ctx, "tcp", "db:5432")  // the test reaches db by name
 
 What does not work as with docker:
 
-- Images have to have a **linux/arm64** variant: the guest's processor
-  is an emulated 64-bit ARM one.
+- Images have to have a **linux/arm64** variant, whatever the host's
+  processor: the kernel unkernel builds runs its programs on kwemu, a
+  64-bit ARM processor emulated in the kernel. An image for amd64 only
+  is refused (`oci.ErrPlatform`).
 - The processor is emulated, so programs run many times slower than on
   the host (see Speed). Starting is fast; computing is not.
 - The image's program is not process 1: an init is, as with
@@ -225,8 +227,13 @@ What does not work as with docker:
 
 ### From the command line
 
-`go install github.com/goccy/go-linux/cmd/golinux@latest` gives a
-command that runs an image the way `docker run` does:
+`golinux` runs an image the way `docker run` does. Each
+[release](https://github.com/goccy/go-linux/releases) has it built for
+macOS and Linux on amd64 and arm64 (archives, and deb, rpm and apk
+packages), with the licenses and notices of what it carries
+([THIRD-PARTY.md](THIRD-PARTY.md)); or
+`go install github.com/goccy/go-linux/cmd/golinux@latest`.
+`golinux version` tells which it is.
 
 ```sh
 golinux run -t alpine:3.22                      # a shell of the image
@@ -412,6 +419,9 @@ with go-linux contains it.
   as one program linked with that code, the rest of the binary may be
   bound by them too. Check with whoever advises you on licenses before
   you distribute one. An OCI image a binary embeds carries the licenses
-  of the software in it as well.
+  of the software in it as well. [THIRD-PARTY.md](THIRD-PARTY.md) names
+  what the kernel holds and where its complete source is, at the
+  revisions built; the `golinux` binaries of the releases carry it with
+  the license texts (`licenses/`).
 
 This section explains, it is not legal advice; the license texts decide.

@@ -61,6 +61,8 @@ func main() {
 		os.Exit(dockerd(os.Args[2:]))
 	case "console":
 		console(os.Args[2:])
+	case "version":
+		os.Exit(printVersion())
 	default:
 		usage()
 	}
@@ -74,7 +76,8 @@ func usage() {
   golinux images                       list the images of the cache
   golinux rmi IMAGE...                 remove images from the cache, by reference or ID
   golinux dockerd [-H ADDRESS]         serve the Docker Engine API, for the docker command and its libraries
-  golinux console [flags]              boot the kernel on the terminal`)
+  golinux console [flags]              boot the kernel on the terminal
+  golinux version                      print golinux's version`)
 	os.Exit(2)
 }
 

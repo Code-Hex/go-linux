@@ -1,0 +1,84 @@
+---
+version: 2
+project_name: golinux
+
+builds:
+  - main: ./cmd/golinux
+    binary: golinux
+    env:
+      - CGO_ENABLED=0
+      # The module builds on its own requirements, not a workspace.
+      - GOWORK=off
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version=v{{.Version}}
+    # The hosts go-linux runs on (README: macOS and Linux).
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    # The kernel's translation has assembly for x86-64-v2 and later
+    # (amd64.v2), and plain Go below it.
+    goamd64:
+      - v2
+
+archives:
+  - name_template: >-
+      {{ .ProjectName }}_v{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    # The binary carries the kernel (GPL-2.0-only): its license, notices
+    # and the source's whereabouts travel with it.
+    files:
+      - LICENSE
+      - README.md
+      - THIRD-PARTY.md
+      - licenses/**/*
+
+nfpms:
+  - file_name_template: >-
+      {{ .ProjectName }}_{{ .Version }}-1_{{ .Arch }}
+    homepage: https://github.com/goccy/go-linux
+    maintainer: goccy
+    description: Run Linux programs and container images inside a Go process
+    license: MIT AND GPL-2.0-only
+    formats:
+      - deb
+      - rpm
+      - apk
+    bindir: /usr/bin
+    contents:
+      - src: LICENSE
+        dst: /usr/share/doc/golinux/LICENSE
+      - src: THIRD-PARTY.md
+        dst: /usr/share/doc/golinux/THIRD-PARTY.md
+      - src: licenses/unkernel/LICENSE
+        dst: /usr/share/doc/golinux/licenses/unkernel/LICENSE
+      - src: licenses/unkernel/THIRD-PARTY.md
+        dst: /usr/share/doc/golinux/licenses/unkernel/THIRD-PARTY.md
+      - src: licenses/go/LICENSE
+        dst: /usr/share/doc/golinux/licenses/go/LICENSE
+      - src: licenses/musl/COPYRIGHT
+        dst: /usr/share/doc/golinux/licenses/musl/COPYRIGHT
+      - src: licenses/zig/LICENSE
+        dst: /usr/share/doc/golinux/licenses/zig/LICENSE
+
+# The source of the release, beside its binaries.
+source:
+  enabled: true
+  name_template: >-
+    {{ .ProjectName }}_v{{ .Version }}_source
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+
+release:
+  prerelease: auto

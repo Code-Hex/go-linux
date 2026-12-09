@@ -542,3 +542,30 @@ func directoryContent(dir *Node) []byte {
 	}
 	return content
 }
+
+// Size is the size of the image r holds from its start, as its
+// superblock says (its blocks): what follows it in r is no part of it.
+func Size(r io.ReaderAt) (int64, error) {
+	var super [128]byte
+	// A read that fills p may say io.EOF all the same, as io.ReaderAt
+	// lets it.
+	if n, err := r.ReadAt(super[:], superOffset); n < len(super) {
+		if errors.Is(err, io.EOF) {
+			return 0, errors.New("erofs: no superblock")
+		}
+		return 0, fmt.Errorf("erofs: %w", err)
+	}
+	le := binary.LittleEndian
+	if le.Uint32(super[0:]) != superMagic {
+		return 0, errors.New("erofs: no superblock")
+	}
+	if super[12] != blockBits {
+		return 0, fmt.Errorf("erofs: blocks of 2^%d bytes, not of %d", super[12], BlockSize)
+	}
+	// The superblock lies in the first block: an image has that one.
+	blocks := int64(le.Uint32(super[36:]))
+	if blocks == 0 {
+		return 0, errors.New("erofs: an image of no blocks")
+	}
+	return blocks << blockBits, nil
+}

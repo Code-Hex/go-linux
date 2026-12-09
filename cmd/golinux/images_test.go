@@ -136,7 +136,7 @@ func TestSaveWritesAnImageThatReadOpens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	image, err := oci.Read(bytes.NewReader(content), int64(len(content)))
+	image, err := oci.Read(bytes.NewReader(content))
 	if err != nil {
 		t.Fatal(err)
 	}

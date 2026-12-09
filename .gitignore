@@ -36,3 +36,6 @@ go.work.sum
 # Distribution images fetched for the tests (make testdata)
 /testdata/*.erofs
 /testdata/*.download
+
+# GoReleaser output
+/dist/
