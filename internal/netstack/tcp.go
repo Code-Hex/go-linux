@@ -47,6 +47,7 @@ type tcpState uint8
 
 const (
 	tcpConnecting  tcpState = iota // the Backend is dialing
+	tcpSynSent                     // host-initiated SYN sent to guest
 	tcpSynReceived                 // SYN-ACK sent
 	tcpEstablished
 	tcpClosed
@@ -106,6 +107,7 @@ type tcpConn struct {
 	writeWaiting bool
 	cancel       context.CancelFunc
 	conn         Conn
+	dialDone     chan error
 
 	// Receiving from the guest.
 	irs     uint32 // the guest's initial sequence number
@@ -210,6 +212,10 @@ func (s *Stack) tcpInput(seg []byte, dst uint32, borrowed bool) {
 		return
 	}
 	if c != nil {
+		if c.state == tcpSynSent {
+			c.inputSynSent(flags, seq, ack, window, seg[20:headerLen])
+			return
+		}
 		c.input(flags, seq, ack, window, payload, borrowed)
 		return
 	}
@@ -325,6 +331,13 @@ func (c *tcpConn) send(flags byte, seq uint32, size int, opts []byte) {
 
 func (c *tcpConn) ack() { c.send(flagACK, c.sndNxt, 0, nil) }
 
+func (c *tcpConn) syn() {
+	opts := []byte{2, 4, ownMSS >> 8, ownMSS & 0xff, 1, 3, 3, c.rcvWS}
+	c.send(flagSYN, c.iss, 0, opts)
+	c.sndNxt = c.iss + 1
+	c.armTimer()
+}
+
 func (c *tcpConn) synAck() {
 	opts := []byte{2, 4, ownMSS >> 8, ownMSS & 0xff}
 	if c.sndWS != 0 || c.rcvWS != 0 {
@@ -438,6 +451,9 @@ func (c *tcpConn) onTimer() {
 	}
 	c.rto = min(c.rto*2, maxRetransmitTimeout)
 	switch {
+	case c.state == tcpSynSent:
+		c.sndNxt = c.iss
+		c.syn()
 	case c.state == tcpSynReceived:
 		c.sndNxt = c.iss
 		c.synAck()
@@ -490,6 +506,13 @@ func (c *tcpConn) close() {
 	}
 	if c.writeWaiting {
 		c.writeCond.Signal()
+	}
+	if c.dialDone != nil {
+		select {
+		case c.dialDone <- ErrClosed:
+		default:
+		}
+		c.dialDone = nil
 	}
 	c.releaseSendBuf()
 }
