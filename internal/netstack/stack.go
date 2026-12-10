@@ -80,6 +80,8 @@ const (
 	// maxPayload is the most a frame for the guest carries above its
 	// IPv4 header: the guest's MTU is 1500.
 	maxPayload = 1500 - 20
+	// maxFrameSize is Ethernet header (14) + MTU (1500).
+	maxFrameSize = 14 + 1500
 
 	icmpPortUnreachable = 3
 	icmpProhibited      = 13
@@ -108,7 +110,10 @@ type Stack struct {
 	backend Backend
 	// output queues a frame for the guest. It must not block and must
 	// not call back into the Stack.
-	output func(frame []byte)
+	output      func(frame []byte)
+	outputBatch func(frames [][]byte)
+	txBatch     [][]byte
+	batching    bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -151,9 +156,61 @@ func (s *Stack) Close() {
 	}
 }
 
+var framePool = sync.Pool{
+	New: func() any {
+		return new([maxFrameSize]byte)
+	},
+}
+
+// SetBatchOutput registers a batch frame sink. When set, TCP flushes
+// enqueue all generated frames in a single call to reduce locking and
+// guest IRQ wake-ups.
+func (s *Stack) SetBatchOutput(fn func(frames [][]byte)) {
+	s.mu.Lock()
+	s.outputBatch = fn
+	s.mu.Unlock()
+}
+
+func (s *Stack) emit(frame []byte) {
+	if s.batching && s.outputBatch != nil {
+		s.txBatch = append(s.txBatch, frame)
+		return
+	}
+	s.output(frame)
+}
+
+func (s *Stack) flushBatch() {
+	if len(s.txBatch) == 0 {
+		return
+	}
+	s.outputBatch(s.txBatch)
+	clear(s.txBatch)
+	s.txBatch = s.txBatch[:0]
+}
+
+// Recycle returns a frame buffer previously passed to output so the
+// stack can reuse it without allocating.
+func (s *Stack) Recycle(frame []byte) {
+	if cap(frame) != maxFrameSize {
+		return
+	}
+	framePool.Put((*[maxFrameSize]byte)(frame[:maxFrameSize]))
+}
+
 // Input takes one Ethernet frame the guest sent. It does not block and
 // keeps frame.
 func (s *Stack) Input(frame []byte) {
+	s.input(frame, false)
+}
+
+// InputBorrowed takes one Ethernet frame whose backing array is only
+// valid for the duration of the call; the stack copies any bytes it
+// must retain.
+func (s *Stack) InputBorrowed(frame []byte) {
+	s.input(frame, true)
+}
+
+func (s *Stack) input(frame []byte, borrowed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || len(frame) < 14 {
@@ -163,7 +220,7 @@ func (s *Stack) Input(frame []byte) {
 	case etherARP:
 		s.arp(frame)
 	case etherIPv4:
-		s.ipv4(frame)
+		s.ipv4(frame, borrowed)
 	}
 }
 
@@ -202,7 +259,7 @@ func (s *Stack) arp(f []byte) {
 	s.output(r)
 }
 
-func (s *Stack) ipv4(f []byte) {
+func (s *Stack) ipv4(f []byte, borrowed bool) {
 	if len(f) < 34 || f[14]>>4 != 4 {
 		return
 	}
@@ -226,7 +283,7 @@ func (s *Stack) ipv4(f []byte) {
 	quote := f[14:min(end, l4+8)]
 	switch f[23] {
 	case protoTCP:
-		s.tcpInput(f[l4:end], dst)
+		s.tcpInput(f[l4:end], dst, borrowed)
 	case protoUDP:
 		s.udpInput(f[l4:end], src, dst, quote)
 	case protoICMP:
@@ -235,16 +292,6 @@ func (s *Stack) ipv4(f []byte) {
 }
 
 // --- Frames for the guest ---------------------------------------------------------
-
-func sum16(b []byte, sum uint32) uint32 {
-	for ; len(b) >= 2; b = b[2:] {
-		sum += uint32(b[0])<<8 | uint32(b[1])
-	}
-	if len(b) == 1 {
-		sum += uint32(b[0]) << 8
-	}
-	return sum
-}
 
 func fold(sum uint32) uint16 {
 	for sum > 0xffff {
@@ -263,11 +310,18 @@ func transportSum(segment []byte, src, dst uint32, proto byte) uint16 {
 // frame makes an Ethernet and IPv4 header for size bytes above them,
 // and returns the whole frame and those bytes.
 func (s *Stack) frame(dstMAC [6]byte, src, dst uint32, proto byte, size int) (frame, payload []byte) {
-	f := make([]byte, 34+size)
-	copy(f[0:], dstMAC[:])
-	copy(f[6:], gatewayMAC[:])
+	total := 34 + size
+	var f []byte
+	if total <= maxFrameSize {
+		bp := framePool.Get().(*[maxFrameSize]byte)
+		f = bp[:total]
+	} else {
+		f = make([]byte, total)
+	}
+	copy(f[0:6], dstMAC[:])
+	copy(f[6:12], gatewayMAC[:])
 	binary.BigEndian.PutUint16(f[12:], etherIPv4)
-	f[14] = 0x45
+	f[14], f[15] = 0x45, 0
 	binary.BigEndian.PutUint16(f[16:], uint16(20+size))
 	s.ipID++
 	binary.BigEndian.PutUint16(f[18:], s.ipID)
@@ -275,7 +329,9 @@ func (s *Stack) frame(dstMAC [6]byte, src, dst uint32, proto byte, size int) (fr
 	f[22], f[23] = 64, proto
 	binary.BigEndian.PutUint32(f[26:], src)
 	binary.BigEndian.PutUint32(f[30:], dst)
-	binary.BigEndian.PutUint16(f[24:], fold(sum16(f[14:34], 0)))
+	ipSum := uint32(0x4500) + uint32(20+size) + uint32(s.ipID) + 0x4000 + (64<<8 | uint32(proto)) +
+		src>>16 + src&0xffff + dst>>16 + dst&0xffff
+	binary.BigEndian.PutUint16(f[24:], fold(ipSum))
 	return f, f[34:]
 }
 
@@ -287,6 +343,7 @@ func (s *Stack) sendUDP(dstMAC [6]byte, src uint32, srcPort uint16, dst uint32, 
 	binary.BigEndian.PutUint16(p[0:], srcPort)
 	binary.BigEndian.PutUint16(p[2:], dstPort)
 	binary.BigEndian.PutUint16(p[4:], uint16(8+len(data)))
+	p[6], p[7] = 0, 0
 	copy(p[8:], data)
 	sum := transportSum(p, src, dst, protoUDP)
 	if sum == 0 {
@@ -321,6 +378,7 @@ func (s *Stack) icmpInput(msg []byte, src, dst uint32, quote []byte) {
 func (s *Stack) icmpUnreachable(quote []byte, to, from uint32, code byte) {
 	f, p := s.frame(s.guestMAC, from, to, protoICMP, 8+len(quote))
 	p[0], p[1] = 3, code
+	clear(p[2:8])
 	copy(p[8:], quote)
 	binary.BigEndian.PutUint16(p[2:], fold(sum16(p, 0)))
 	s.output(f)

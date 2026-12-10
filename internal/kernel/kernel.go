@@ -161,7 +161,7 @@ func New(cfg Config) (*Kernel, error) {
 	k.vsock = newVsockDevice(k)
 	if cfg.Network != nil {
 		k.net = &netDevice{k: k}
-		k.net.host = cfg.Network(k.net.deliver)
+		k.net.attach(cfg.Network(k.net.deliver))
 	}
 	// The kernel imports its memory: the host decides its size, and the
 	// kernel sizes its RAM from memory.size at boot. The instance starts

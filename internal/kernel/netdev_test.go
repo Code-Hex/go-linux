@@ -115,6 +115,104 @@ func TestNetworkDeviceCarriesFramesBothWays(t *testing.T) {
 	}
 }
 
+// fastWire implements the optional batchOutputter, frameRecycler, and
+// borrowedInput hooks on netDevice.
+type fastWire struct {
+	mu           sync.Mutex
+	deliverBatch func([][]byte)
+	recycled     int
+	borrowed     [][]byte
+}
+
+func (w *fastWire) MAC() [6]byte                     { return wireMAC }
+func (w *fastWire) Input([]byte)                     {}
+func (w *fastWire) Close()                           {}
+func (w *fastWire) SetBatchOutput(fn func([][]byte)) { w.deliverBatch = fn }
+func (w *fastWire) Recycle([]byte) {
+	w.mu.Lock()
+	w.recycled++
+	w.mu.Unlock()
+}
+func (w *fastWire) InputBorrowed(frame []byte) {
+	w.mu.Lock()
+	w.borrowed = append(w.borrowed, append([]byte(nil), frame...))
+	w.mu.Unlock()
+}
+
+// deliverBatch queues frames under one lock, recycles received and
+// overflow-dropped frames, InputBorrowed avoids extra copies, and
+// irqNet is raised only when the queue transitions from empty.
+func TestNetworkDeviceBatchRecycleAndIRQCoalescing(t *testing.T) {
+	w := &fastWire{}
+	k := newKernel(t, Config{Network: func(func([]byte)) Network { return w }})
+	d, s := &devices{k: k}, newScratch(k)
+
+	if w.deliverBatch == nil {
+		t.Fatal("SetBatchOutput was not wired by netDevice.attach")
+	}
+
+	// InputBorrowed is preferred over Input when implemented.
+	frame := s.put([]byte("borrowed"))
+	d.Wasm_driver_net_send(k.mod, int64(frame), 8)
+	if len(w.borrowed) != 1 || string(w.borrowed[0]) != "borrowed" {
+		t.Fatalf("borrowed = %q, want [\"borrowed\"]", w.borrowed)
+	}
+
+	// Clear any initial IRQ state, then deliver a batch to an empty queue.
+	k.pendingIRQs.Store(0)
+	w.deliverBatch([][]byte{[]byte("one"), []byte("two")})
+	if k.pendingIRQs.Swap(0)&(1<<irqNet) == 0 {
+		t.Fatal("expected irqNet when queue transitioned from empty to non-empty")
+	}
+
+	// Delivering another batch while the queue is already non-empty must
+	// not raise irqNet again.
+	w.deliverBatch([][]byte{[]byte("three")})
+	if got := k.pendingIRQs.Swap(0); got&(1<<irqNet) != 0 {
+		t.Fatalf("unexpected irqNet while queue was non-empty: %#x", got)
+	}
+
+	// Drain all 3 frames and verify Recycle is called for each.
+	buf := s.alloc(16)
+	var got []string
+	for {
+		n := d.Wasm_driver_net_recv(k.mod, int64(buf), 16)
+		if n == 0 {
+			break
+		}
+		got = append(got, string(s.mem[buf:buf+uint32(n)]))
+	}
+	if len(got) != 3 || got[0] != "one" || got[1] != "two" || got[2] != "three" {
+		t.Fatalf("received %q, want [one two three]", got)
+	}
+	if w.recycled != 3 {
+		t.Fatalf("recycled = %d, want 3", w.recycled)
+	}
+
+	// Delivering after the queue is empty raises irqNet again.
+	w.deliverBatch([][]byte{[]byte("four")})
+	if k.pendingIRQs.Swap(0)&(1<<irqNet) == 0 {
+		t.Fatal("expected irqNet after queue was drained and refilled")
+	}
+	d.Wasm_driver_net_recv(k.mod, 0, 0)
+
+	// Overflow frames in deliverBatch are recycled.
+	w.recycled = 0
+	overflow := make([][]byte, maxQueuedFrames+5)
+	for i := range overflow {
+		overflow[i] = []byte("x")
+	}
+	w.deliverBatch(overflow)
+	if w.recycled != 5 {
+		t.Fatalf("overflow recycled = %d, want 5", w.recycled)
+	}
+	for d.Wasm_driver_net_recv(k.mod, 0, 0) != 0 {
+	}
+	if w.recycled != maxQueuedFrames+5 {
+		t.Fatalf("total recycled = %d, want %d", w.recycled, maxQueuedFrames+5)
+	}
+}
+
 // The AF_VSOCK driver's packets must lie in the guest's memory; a
 // packet for the guest whose buffer does not is lost, and with nothing
 // queued the driver gets nothing.
